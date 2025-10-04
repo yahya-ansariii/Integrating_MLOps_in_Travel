@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flight-price-config
+  namespace: travel-ml
+data:
+  FLASK_ENV: "production"
+  PYTHONPATH: "/app"
+  MODEL_PATH: "/app/models"

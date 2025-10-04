@@ -1,0 +1,141 @@
+pipeline {
+    agent any
+    
+    environment {
+        DOCKER_IMAGE = 'travel-ml-api'
+        DOCKER_TAG = "${env.BUILD_NUMBER}"
+        KUBECONFIG = credentials('kubeconfig')
+        MLFLOW_TRACKING_URI = 'http://mlflow-server:5000'
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+        
+        stage('Code Quality') {
+            parallel {
+                stage('Lint') {
+                    steps {
+                        sh '''
+                            python -m flake8 api/ --max-line-length=100
+                            python -m black --check api/
+                        '''
+                    }
+                }
+                stage('Security Scan') {
+                    steps {
+                        sh '''
+                            python -m bandit -r api/ -f json -o bandit-report.json
+                        '''
+                    }
+                    post {
+                        always {
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: '.',
+                                reportFiles: 'bandit-report.json',
+                                reportName: 'Security Report'
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Test') {
+            steps {
+                sh '''
+                    python -m pytest tests/ -v --cov=api --cov-report=xml
+                '''
+            }
+            post {
+                always {
+                    publishCoverage adapters: [
+                        coberturaAdapter('coverage.xml')
+                    ], sourceFileResolver: sourceFiles('STORE_LAST_BUILD')
+                }
+            }
+        }
+        
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    def image = docker.build("${DOCKER_IMAGE}:${DOCKER_TAG}")
+                    docker.withRegistry('', 'docker-registry-credentials') {
+                        image.push()
+                        image.push('latest')
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy to Staging') {
+            steps {
+                sh '''
+                    kubectl apply -f k8s/namespace.yaml
+                    kubectl apply -f k8s/configmap.yaml
+                    kubectl apply -f k8s/pvc.yaml
+                    kubectl apply -f k8s/deployment.yaml
+                    kubectl apply -f k8s/service.yaml
+                    kubectl apply -f k8s/hpa.yaml
+                '''
+            }
+        }
+        
+        stage('Integration Tests') {
+            steps {
+                sh '''
+                    # Wait for deployment to be ready
+                    kubectl wait --for=condition=available --timeout=300s deployment/flight-price-api -n travel-ml
+                    
+                    # Get service URL
+                    SERVICE_URL=$(kubectl get service flight-price-service -n travel-ml -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+                    
+                    # Run integration tests
+                    python tests/integration_test.py --base-url http://$SERVICE_URL
+                '''
+            }
+        }
+        
+        stage('Deploy to Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                sh '''
+                    # Update production deployment
+                    kubectl set image deployment/flight-price-api flight-price-api=${DOCKER_IMAGE}:${DOCKER_TAG} -n travel-ml
+                    kubectl rollout status deployment/flight-price-api -n travel-ml
+                '''
+            }
+        }
+    }
+    
+    post {
+        always {
+            sh '''
+                # Clean up old images
+                docker image prune -f
+            '''
+        }
+        success {
+            emailext (
+                subject: "Build Successful: ${env.JOB_NAME} - ${env.BUILD_NUMBER}",
+                body: "The build was successful!",
+                to: "${env.CHANGE_AUTHOR_EMAIL}"
+            )
+        }
+        failure {
+            emailext (
+                subject: "Build Failed: ${env.JOB_NAME} - ${env.BUILD_NUMBER}",
+                body: "The build failed. Please check the logs.",
+                to: "${env.CHANGE_AUTHOR_EMAIL}"
+            )
+        }
+    }
+}
